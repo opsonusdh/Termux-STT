@@ -624,9 +624,9 @@ def _calibrate(debug: bool = False) -> float:
 #  CORE GENERATOR
 
 _SILENCE_THRESHOLDS = [
-    (3.0, 1.0),
-    (10.0, 1.5),
-    (MAX_RECORDING_SEC_STREAM, 1.8),
+    (3.0, 2),
+    (10.0, 3),
+    (MAX_RECORDING_SEC_STREAM, 4),
 ]
 
 
@@ -827,7 +827,6 @@ def listen(
         energy_threshold = float(threshold)
         if debug:
             print(f"[calibrate] using supplied threshold={energy_threshold:.4f} (no calibration)")
-            
     elif calibrate_once:
         energy_threshold = _calibrate(debug=debug)
     else:
