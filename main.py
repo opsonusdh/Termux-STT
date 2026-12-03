@@ -2,6 +2,7 @@ import atexit
 import http.client
 import io
 import json
+import math
 import os
 import queue
 import re
@@ -43,13 +44,11 @@ SAMPLE_RATE = 16000
 CHANNELS = 1
 BLOCK_DURATION = 0.10  # 100 ms blocks
 
-# Normal endpointing: wait for silence before committing.
-SILENCE_TIMEOUT = 2
-
-# When the stream grows too long, we do NOT cut mid-word.
-# We only arm a pending commit and then wait for the next silence edge.
-MAX_RECORDING_SEC_STREAM = 20.0
-FORCE_COMMIT_SILENCE_TIMEOUT = 0.35
+# Silence deadline only: recording continues through speech at any length.
+SILENCE_TIMEOUT = 2.0
+MAX_SILENCE_TIMEOUT = 10.0
+MAX_ADDITIONAL_SILENCE = MAX_SILENCE_TIMEOUT - SILENCE_TIMEOUT
+SILENCE_ADAPTATION_SCALE = 20.0
 
 # Audio queue: bounded to prevent unbounded RAM growth during realtime processing.
 # If transcription stalls (CPU throttle, server delay, long speech), queue won't grow infinitely.
@@ -623,20 +622,19 @@ def _calibrate(debug: bool = False) -> float:
 
 #  CORE GENERATOR
 
-_SILENCE_THRESHOLDS = [
-    (3.0, 2),
-    (10.0, 3),
-    (MAX_RECORDING_SEC_STREAM, 4),
-]
+def _silence_timeout_for_clip(speech_elapsed: float) -> float:
+    """Return the required continuous silence, bounded to 2–10 seconds.
 
-
-def _silence_timeout_for_clip(clip_elapsed: float, pending_force_commit: bool) -> float:
-    if pending_force_commit:
-        return FORCE_COMMIT_SILENCE_TIMEOUT
-    for threshold, timeout in _SILENCE_THRESHOLDS:
-        if clip_elapsed < threshold:
-            return timeout
-    return 1.8
+    The allowance is ``2 + 8 * (1 - exp(-max(0, t - 2) / 20))``, where
+    ``t`` is the recording duration before the current silence run. Waiting
+    therefore cannot extend its own deadline. This never limits audio length.
+    """
+    adaptation_elapsed = max(0.0, speech_elapsed - SILENCE_TIMEOUT)
+    extra_silence = MAX_ADDITIONAL_SILENCE * (
+        1.0 - math.exp(-adaptation_elapsed / SILENCE_ADAPTATION_SCALE)
+    )
+    stopping_time = SILENCE_TIMEOUT + extra_silence
+    return min(stopping_time, MAX_SILENCE_TIMEOUT)
 
 
 def _listen_generator(
@@ -654,22 +652,22 @@ def _listen_generator(
     recording: list = []
     recording_samples: int = 0
     is_recording: bool = False
+    silence_samples: int = 0
     silence_time: float = 0.0
     clip_elapsed: float = 0.0
     speech_frames: int = 0
-    pending_force_commit: bool = False
     pre_roll = deque(maxlen=PRE_ROLL_FRAMES)
 
     def reset_state():
-        nonlocal recording, recording_samples, is_recording, silence_time
-        nonlocal clip_elapsed, speech_frames, pending_force_commit
+        nonlocal recording, recording_samples, is_recording, silence_samples
+        nonlocal silence_time, clip_elapsed, speech_frames
         recording = []
         recording_samples = 0
         is_recording = False
+        silence_samples = 0
         silence_time = 0.0
         clip_elapsed = 0.0
         speech_frames = 0
-        pending_force_commit = False
         pre_roll.clear()
 
     def audio_callback(indata, frames, time_info, status):
@@ -717,7 +715,7 @@ def _listen_generator(
                         f"[DBG] E={energy:.4f} T={energy_threshold:.4f} "
                         f"rec={int(is_recording)} sf={speech_frames:02d} "
                         f"sil={silence_time:.2f}s el={clip_elapsed:.2f}s "
-                        f"pend={int(pending_force_commit)} [{tag}] "
+                        f"max_sil={MAX_SILENCE_TIMEOUT:.1f}s [{tag}] "
                         f"backend={backend} | {bar}"
                     )
 
@@ -737,7 +735,8 @@ def _listen_generator(
                     else:
                         recording.append(audio)
                         recording_samples += len(audio)
-                        clip_elapsed += BLOCK_DURATION
+                        clip_elapsed = recording_samples / SAMPLE_RATE
+                        silence_samples = 0
                         silence_time = 0.0
 
                 #  SILENCE BRANCH 
@@ -748,24 +747,21 @@ def _listen_generator(
                     if is_recording:
                         recording.append(audio)
                         recording_samples += len(audio)
-                        clip_elapsed += BLOCK_DURATION
-                        silence_time += BLOCK_DURATION
+                        clip_elapsed = recording_samples / SAMPLE_RATE
+                        silence_samples += len(audio)
+                        silence_time = silence_samples / SAMPLE_RATE
 
                         if debug:
                             print(f"[DBG] silence_time={silence_time:.2f}s")
 
-                #  SOFT CAP ARMING 
-                if is_recording and clip_elapsed >= MAX_RECORDING_SEC_STREAM:
-                    pending_force_commit = True
-
-                #  COMMIT BRANCH 
-                current_silence_timeout = _silence_timeout_for_clip(
-                    clip_elapsed=clip_elapsed,
-                    pending_force_commit=pending_force_commit,
+                #  COMMIT BRANCH
+                # Base adaptation on the recording before this pause began;
+                # otherwise each silent block would move the goalposts.
+                speech_elapsed = max(0.0, clip_elapsed - silence_time)
+                current_silence_timeout = _silence_timeout_for_clip(speech_elapsed)
+                should_commit = (
+                    is_recording and silence_time >= current_silence_timeout
                 )
-
-                should_commit = is_recording and silence_time >= current_silence_timeout
-
                 if should_commit:
                     total_sec = recording_samples / SAMPLE_RATE
                     if debug:
